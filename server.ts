@@ -95,22 +95,53 @@ async function callAIProvider(
   throw new Error(`Unknown provider: ${provider}`);
 }
 
+// nitter.net shut down; public Nitter instances come and go, so try several (override via NITTER_HOSTS).
+const NITTER_HOSTS = (process.env.NITTER_HOSTS || 'xcopy.uk,nitter.netbub.com,xcancel.com,nitter.poast.org')
+  .split(',').map(h => h.trim()).filter(Boolean);
+const X_USER_RE = /^https?:\/\/(?:www\.)?(?:x\.com|twitter\.com|xcancel\.com|nitter\.[^/]+)\/([A-Za-z0-9_]{1,15})(?:\/rss)?\/?(?:[?#].*)?$/;
+
+const feedUrlCandidates = (url: string) => {
+  const user = url.match(X_USER_RE)?.[1];
+  return user ? NITTER_HOSTS.map(h => `https://${h}/${user}/rss`) : [url];
+};
+
+async function fetchAndParse(url: string, timeoutMs: number) {
+  try {
+    // Native fetch has better TLS compatibility than rss-parser's client
+    const response = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'application/rss+xml, application/xml, text/xml, */*',
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) throw new Error(`Failed to fetch: ${response.status} ${response.statusText}`);
+    const xml = await response.text();
+    if (!xml.trim().startsWith('<')) throw new Error("Response is not a valid XML/RSS feed (received non-XML content)");
+    return await parser.parseString(xml);
+  } catch (error: any) {
+    console.log(`Fetch failed for ${url} (${error.message}), attempting fallback...`);
+    return await parser.parseURL(url);
+  }
+}
+
+async function fetchFeed(url: string, timeoutMs: number) {
+  const errors: string[] = [];
+  for (const candidate of feedUrlCandidates(url)) {
+    try {
+      return await fetchAndParse(candidate, timeoutMs);
+    } catch (error: any) {
+      errors.push(`${candidate}: ${error.message}`);
+    }
+  }
+  throw new Error(errors.join('; '));
+}
+
 async function startServer() {
   const app = express();
   const PORT = 3005;
 
   app.use(express.json());
-
-  // Helper to convert X.com to Nitter RSS
-  const convertXToNitter = (url: string) => {
-    if (url.includes('x.com') || url.includes('twitter.com')) {
-      const username = url.split('/').pop();
-      if (username) {
-        return `https://nitter.net/${username}/rss`;
-      }
-    }
-    return url;
-  };
 
   // Settings API
   app.get("/api/settings/:key", (req, res) => {
@@ -137,11 +168,9 @@ async function startServer() {
       return res.status(400).json({ error: "Name and URL are required" });
     }
 
-    const xmlUrl = type === 'x' ? convertXToNitter(url) : url;
-
     try {
-      const info = db.prepare("INSERT INTO feeds (name, xmlUrl, type, category) VALUES (?, ?, ?, ?)").run(name, xmlUrl, type || 'rss', category || 'General');
-      res.json({ id: info.lastInsertRowid, name, xmlUrl, type: type || 'rss', category: category || 'General' });
+      const info = db.prepare("INSERT INTO feeds (name, xmlUrl, type, category) VALUES (?, ?, ?, ?)").run(name, url, type || 'rss', category || 'General');
+      res.json({ id: info.lastInsertRowid, name, xmlUrl: url, type: type || 'rss', category: category || 'General' });
     } catch (error: any) {
       if (error.code === 'SQLITE_CONSTRAINT') {
         res.status(400).json({ error: "Feed already exists" });
@@ -165,43 +194,10 @@ async function startServer() {
     }
 
     try {
-      // Use native fetch for better TLS compatibility than the default rss-parser client
-      const response = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          'Accept': 'application/rss+xml, application/xml, text/xml, */*',
-        },
-        signal: AbortSignal.timeout(15000), // 15s timeout
-      });
-
-      if (!response.ok) {
-        throw new Error(`Failed to fetch: ${response.status} ${response.statusText}`);
-      }
-
-      const xml = await response.text();
-
-      // Basic check to see if it's actually XML/RSS
-      if (!xml.trim().startsWith('<')) {
-        throw new Error("Response is not a valid XML/RSS feed (received non-XML content)");
-      }
-
-      const feed = await parser.parseString(xml);
-      res.json(feed);
+      res.json(await fetchFeed(url, 15000));
     } catch (error: any) {
       console.error(`Error parsing RSS from ${url}:`, error.message);
-
-      // Fallback to direct parser.parseURL if fetch fails for some reason
-      try {
-        console.log(`Attempting fallback for ${url}...`);
-        const feed = await parser.parseURL(url);
-        return res.json(feed);
-      } catch (fallbackError: any) {
-        res.status(500).json({
-          error: "Failed to parse RSS feed",
-          details: error.message,
-          fallbackDetails: fallbackError.message
-        });
-      }
+      res.status(500).json({ error: "Failed to parse RSS feed", details: error.message });
     }
   });
 
@@ -218,29 +214,10 @@ async function startServer() {
       const feeds = await Promise.all(
         targetUrls.map(async (url) => {
           try {
-            // Use fetch for better compatibility
-            const response = await fetch(url, {
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-              },
-              signal: AbortSignal.timeout(10000),
-            });
-
-            if (!response.ok) throw new Error(`Fetch failed: ${response.status}`);
-
-            const xml = await response.text();
-            if (!xml.trim().startsWith('<')) throw new Error("Not XML");
-
-            const feed = await parser.parseString(xml);
+            const feed = await fetchFeed(url, 10000);
             return { url, items: feed.items.slice(0, 3) }; // Only top 3 items per feed
-          } catch (e) {
-            // Fallback to parseURL
-            try {
-              const feed = await parser.parseURL(url);
-              return { url, items: feed.items.slice(0, 3) };
-            } catch (fallbackError) {
-              return { url, items: [], error: true };
-            }
+          } catch {
+            return { url, items: [], error: true };
           }
         })
       );
